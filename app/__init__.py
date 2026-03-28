@@ -20,3 +20,5 @@ from app import models
 
 db.create_all()
 
+from app.cli import admin_cli
+app.cli.add_command(admin_cli)
