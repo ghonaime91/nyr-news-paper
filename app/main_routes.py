@@ -1,475 +1,604 @@
-from app import (
-     app,
-     bcrypt
-
-) 
+from functools import wraps
+import os
+import random
 import re
-from app.models import *
 from flask import (
-   render_template,
-   redirect,
-   request,
-   session,
-   url_for,
-   flash
+    render_template,
+    redirect,
+    request,
+    session,
+    url_for,
+    flash,
 )
-
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import joinedload
 from werkzeug.utils import secure_filename
-import re,os,random
+from app import app, bcrypt
+from app.models import db, User, Role, Category, Article, Comment
 
-# function to validate an email
+ALLOWED_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
+ALLOWED_AUDIO_EXTENSIONS = {"mp3", "wav", "ogg", "m4a"}
+MAX_CONTENT_LENGTH_HINT = 25 * 1024 * 1024  # 25 MB
+
+
 def validate_email(email):
-    pattern = r'^[\w\.-]+@[\w\.-]+\.\w+$'
-    if re.match(pattern, email):
+    pattern = r"^[\w\.-]+@[\w\.-]+\.\w+$"
+    return bool(re.match(pattern, (email or "").strip()))
+
+
+def get_categories():
+    return Category.query.order_by(Category.id.asc()).all()
+
+
+def _has_allowed_extension(filename, allowed_extensions):
+    if not filename or "." not in filename:
+        return False
+    ext = filename.rsplit(".", 1)[1].strip().lower()
+    return ext in allowed_extensions
+
+
+def _clear_invalid_session():
+    session.pop("user", None)
+
+
+def _get_active_session_user():
+    sess_user = session.get("user")
+    if not isinstance(sess_user, dict):
+        _clear_invalid_session()
+        return None
+
+    user_id = sess_user.get("id")
+    if not user_id:
+        _clear_invalid_session()
+        return None
+
+    try:
+        uid = int(user_id)
+    except (ValueError, TypeError):
+        _clear_invalid_session()
+        return None
+
+    db_user = User.query.options(joinedload(User.role)).get(uid)
+    if not db_user or not db_user.is_active:
+        _clear_invalid_session()
+        return None
+
+    role_title = db_user.role.title if db_user.role else "user"
+    normalized = {
+        "id": db_user.id,
+        "first_name": db_user.first_name or "",
+        "name": f"{db_user.first_name or ''} {db_user.last_name or ''}".strip(),
+        "email": db_user.email,
+        "role": role_title,
+    }
+    session["user"] = normalized
+    return normalized
+
+
+def guest_only(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if _get_active_session_user() is not None:
+            return redirect(url_for("index"))
+        return f(*args, **kwargs)
+
+    return decorated_function
+
+
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if _get_active_session_user() is None:
+            flash("يجب تسجيل الدخول أولاً", "danger")
+            return redirect(url_for("login"))
+        return f(*args, **kwargs)
+
+    return decorated_function
+
+
+def role_required(*allowed_roles):
+    def decorator(f):
+        @wraps(f)
+        @login_required
+        def decorated_function(*args, **kwargs):
+            current_user = _get_active_session_user()
+            if not current_user or current_user.get("role") not in allowed_roles:
+                flash("غير مصرح بالدخول", "danger")
+                return redirect(url_for("index"))
+            return f(*args, **kwargs)
+
+        return decorated_function
+
+    return decorator
+
+
+def _save_upload(file_storage, subfolder, allowed_extensions=None):
+    if not file_storage or not getattr(file_storage, "filename", None):
+        return None
+
+    raw_name = file_storage.filename.strip()
+    if not raw_name:
+        return None
+
+    safe_name = secure_filename(raw_name)
+    if not safe_name or safe_name.strip(".") == "":
+        return False
+
+    if allowed_extensions is not None and not _has_allowed_extension(
+        safe_name, allowed_extensions
+    ):
+        return False
+
+    unique_name = f"{random.randint(1, 1000000)}_{safe_name}"
+    target_folder = os.path.join(app.static_folder, subfolder)
+    os.makedirs(target_folder, exist_ok=True)
+    file_storage.save(os.path.join(target_folder, unique_name))
+    return unique_name
+
+
+def _delete_upload(filename, subfolder):
+    if not filename or filename == "none":
+        return
+    safe_filename = os.path.basename(filename)
+    if not safe_filename or safe_filename != filename:
+        return
+    file_path = os.path.join(app.static_folder, subfolder, safe_filename)
+    if os.path.isfile(file_path):
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+
+
+def _approved_articles_query():
+    return (
+        Article.query.options(
+            joinedload(Article.author),
+            joinedload(Article.category),
+        )
+        .filter(Article.is_approved == True)
+        .order_by(Article.created_at.desc(), Article.id.desc())
+    )
+
+
+def _parse_valid_category_id(raw_value):
+    try:
+        cat_id = int(str(raw_value or "").strip())
+    except (ValueError, TypeError):
+        return None
+    if cat_id <= 0:
+        return None
+    category = Category.query.get(cat_id)
+    return category.id if category else None
+
+
+def _commit_or_rollback(error_message="حدث خطأ أثناء حفظ البيانات"):
+    try:
+        db.session.commit()
         return True
-    else:
+    except SQLAlchemyError:
+        db.session.rollback()
+        flash(error_message, "danger")
         return False
 
 
 @app.route("/")
 def index():
-     header_subjects = Article.query.filter(
-          Article.is_approved==True
-          ).order_by(
-          Article.created_at.desc()
-          ).limit(2).all()
-     rest_subjects = Article.query.filter(
-          Article.is_approved==True
-          ).order_by(
-          Article.created_at.desc()
-          ).offset(2).limit(6).all()
-     end_subjects = Article.query.filter(
-          Article.is_approved==True
-          ).order_by(
-          Article.created_at.desc()
-          ).offset(8).limit(2).all()
-     return render_template(
-          "main/index.html",
-          header_subjects=header_subjects,
-          rest_subjects=rest_subjects,
-           end_subjects=end_subjects
-             )
+    approved_query = _approved_articles_query()
+
+    header_subjects = approved_query.limit(2).all()
+    rest_subjects = approved_query.offset(2).limit(6).all()
+    end_subjects = approved_query.offset(8).limit(2).all()
+
+    return render_template(
+        "main/index.html",
+        header_subjects=header_subjects,
+        rest_subjects=rest_subjects,
+        end_subjects=end_subjects,
+    )
 
 
-@app.route("/categories/<cat_id>/subjects")
+@app.route("/categories/<int:cat_id>/subjects")
 def subjects_by_categories(cat_id):
-     subjects = Article.query.filter(
-          Article.category_id == cat_id
-          ).filter(
-          Article.is_approved==True
-          ).order_by(
-          Article.created_at.desc()
-          ).all()
+    if cat_id <= 0:
+        return redirect(url_for("index"))
 
-
-     return render_template("main/subject_category.html",subjects=subjects)
-
+    subjects = (
+        Article.query.options(
+            joinedload(Article.author),
+            joinedload(Article.category),
+        )
+        .filter(
+            Article.category_id == cat_id,
+            Article.is_approved == True,
+        )
+        .order_by(Article.created_at.desc(), Article.id.desc())
+        .all()
+    )
+    return render_template("main/subject_category.html", subjects=subjects)
 
 
 @app.route("/about")
 def about():
-     return render_template ("main/about.html")
+    return render_template("main/about.html")
 
 
 @app.route("/chatbot")
 def chatbot():
-     return render_template ("main/chatbot.html")
+    return render_template("main/chatbot.html")
 
 
-@app.route("/login",methods=["GET","POST"])
+@app.route("/login", methods=["GET", "POST"])
+@guest_only
 def login():
-     if 'user' in session:
-          return redirect(url_for("index"))
-     
-     if request.method == 'POST':
-          login_data = request.form.to_dict()
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
 
-          # check for empty inputs
-          if login_data['email'] == '' or login_data['password'] == '':
-               flash("من فضلك ادخل الايميل وكلمة المرور!","danger")
-               return redirect(url_for("login"))
-          
-          # check if user exist
-          user = User.query.filter(User.email == login_data['email']).first()
+        if not email or not password:
+            flash("من فضلك ادخل الايميل وكلمة المرور!", "danger")
+            return redirect(url_for("login"))
 
-          # if no user with this email
-          if not user:
-               flash ("من فضلك تأكد من الايميل ",'danger')
-               return redirect(url_for("login"))
-          
-          # if wrong password
-          if not bcrypt.check_password_hash(user.password, login_data['password']):
-              flash("من فضلك تأكد من كلمة المرور", 'danger')
-              return redirect(url_for("login"))
-          
-          if not user.is_active:
-               flash("حسابك في انتظار التفعيل من قبل المدير",'danger')
-               return redirect(url_for("login"))
-          
-          session['user'] = {
-               "id"    : user.id,
-               "first_name":user.first_name ,
-               "name"  : f"{user.first_name} {user.last_name}",
-               "email" : user.email,
-               "role"  :user.role.title,
-          }
+        user = (
+            User.query.options(joinedload(User.role))
+            .filter(User.email.ilike(email))
+            .first()
+        )
 
-          flash( f"مرحبا بعودتك يا  {session['user']['name']}", 'success')  
-          return redirect(url_for("index"))
-     
-     return render_template("main/login.html")
+        if not user or not user.password:
+            flash("من فضلك تأكد من الايميل أو كلمة المرور", "danger")
+            return redirect(url_for("login"))
+
+        try:
+            password_ok = bcrypt.check_password_hash(user.password, password)
+        except ValueError:
+            password_ok = False
+
+        if not password_ok:
+            flash("من فضلك تأكد من الايميل أو كلمة المرور", "danger")
+            return redirect(url_for("login"))
+
+        if not user.is_active:
+            flash("حسابك في انتظار التفعيل من قبل المدير", "danger")
+            return redirect(url_for("login"))
+
+        role_title = user.role.title if user.role else "user"
+        full_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or user.email
+
+        session["user"] = {
+            "id": user.id,
+            "first_name": user.first_name or "",
+            "name": full_name,
+            "email": user.email,
+            "role": role_title,
+        }
+
+        flash(f"مرحبا بعودتك يا  {session['user']['name']}", "success")
+        return redirect(url_for("index"))
+
+    return render_template("main/login.html")
 
 
-@app.route("/signup", methods=['GET','POST'])
+@app.route("/signup", methods=["GET", "POST"])
+@guest_only
 def signup():
-     if "user" in session:
-          return redirect(url_for("index"))
-     error=''
-     # get all roles except admin
-     roles = Role.query.filter(Role.title !="admin" ).all()
-     role_ids = [role.id for role in roles]
+    roles = Role.query.filter(Role.title != "admin").order_by(Role.id.asc()).all()
+    role_ids = {role.id for role in roles}
 
-     # on form submit
-     if request.method == 'POST':
-          form_data = request.form.to_dict()
+    if request.method == "POST":
+        form_data = {
+            "first_name": request.form.get("first_name", "").strip(),
+            "last_name": request.form.get("last_name", "").strip(),
+            "email": request.form.get("email", "").strip().lower(),
+            "password": request.form.get("password", ""),
+            "user_role": request.form.get("user_role", "").strip(),
+        }
 
-          # check for empty inputs
-          for key in form_data:
-               if form_data[key].strip() == '':
-                    error='empty input'
-                    break
+        error = ""
+        selected_role_id = None
 
-          # check for email unique or not
-          email_to_check = User.query.filter(
-               User.email == form_data['email']
-               ).first()
-         
-          if email_to_check:
-               error = 'used email'
-          if not validate_email(form_data['email']):
-               error='invalid email'
+        if any(value == "" for value in form_data.values()):
+            error = "empty input"
+        elif not validate_email(form_data["email"]):
+            error = "invalid email"
+        elif User.query.filter(User.email.ilike(form_data["email"])).first():
+            error = "used email"
+        else:
+            try:
+                selected_role_id = int(form_data["user_role"])
+                if selected_role_id not in role_ids:
+                    error = "role error"
+            except (ValueError, TypeError):
+                error = "role error"
 
-          # if any empty input          
-          if error == 'empty input':
-               return render_template(
-                    "main/signup.html",
-                    error     = error,
-                    form_data = form_data,
-                    roles     = roles
-                    )   
-                
-          # if invalid email
-          if error == 'invalid email':
-               return render_template(
-                    "main/signup.html",
-                    error     = error,
-                    form_data = form_data,
-                    roles     = roles
-                    ) 
-          
-          # if email is used
-          if error == 'used email':
-               return render_template(
-                    "main/signup.html",
-                    error     = error,
-                    form_data = form_data,
-                    roles     = roles
-                    )   
-           
-          # validate roles
-          user_role = int(form_data['user_role'])
-          if user_role not in role_ids:
-               error = 'role error'
+        if error:
+            return render_template(
+                "main/signup.html",
+                error=error,
+                form_data=form_data,
+                roles=roles,
+            )
 
-          # if role is not valid
-          if error == 'role error':
-               return render_template(
-                    "main/signup.html",
-                    error     = error,
-                    form_data = form_data,
-                    roles     = roles
-                    )  
+        hashed_password = bcrypt.generate_password_hash(
+            form_data["password"]
+        ).decode("utf-8")
 
-          # if no error hash the password
-          hashed_password = bcrypt.generate_password_hash(
-               form_data['password']
-               ).decode('utf-8')
-          # create a new user
-          user = User(
-               first_name = form_data['first_name'],
-               last_name  = form_data['last_name'],
-               email      = form_data['email'],
-               password   = hashed_password,
-               role_id    = form_data['user_role']
-               )
-          db.session.add(user)
-          db.session.commit()
+        user = User(
+            first_name=form_data["first_name"],
+            last_name=form_data["last_name"],
+            email=form_data["email"],
+            password=hashed_password,
+            role_id=selected_role_id,
+        )
+        db.session.add(user)
+        if not _commit_or_rollback("حدث خطأ أثناء إنشاء الحساب، حاول مرة أخرى"):
+            return render_template(
+                "main/signup.html",
+                error="",
+                form_data=form_data,
+                roles=roles,
+            )
 
-          flash('تم التسجيل بنجاح ولكن حسابك في انتظار موافقة مدير الموقع',"success")
-          return render_template("main/login.html")
-     
+        flash("تم التسجيل بنجاح ولكن حسابك في انتظار موافقة مدير الموقع", "success")
+        return redirect(url_for("login"))
 
-     return render_template(
-          "main/signup.html", roles=roles
-          )
+    return render_template("main/signup.html", roles=roles)
 
 
 @app.route("/signout")
 def signout():
-     session.clear()
-     return redirect(url_for("login"))
+    session.clear()
+    return redirect(url_for("login"))
 
 
-@app.route("/subjects/all/<sub_id>", methods=['GET', 'POST'])
+@app.route("/subjects/all/<int:sub_id>", methods=["GET", "POST"])
 def show_one_subject(sub_id):
-    article = Article.query.get_or_404(sub_id)
-    if not article.is_approved:
-         flash("الموضوع في انتظار الموافقة على النشر من قبل المدير",'warning')
-         return redirect(url_for("index"))
-    comments = Comment.query.filter_by(article_id=sub_id).order_by(Comment.created_at).all()
-    
-    if request.method == 'POST':
-        # التحقق من تسجيل الدخول
-        if 'user' not in session:
-            flash('يجب تسجيل الدخول لتتمكن من إضافة تعليق', 'danger')
-            return redirect(url_for('login'))  # توجيه المستخدم إلى صفحة تسجيل الدخول
-        
-        content = request.form.get('content')
-        
-        if content:
-            new_comment = Comment(user_id=session['user']['id'], article_id=sub_id, content=content)
-            db.session.add(new_comment)
-            db.session.commit()
-            flash('تمت إضافة التعليق بنجاح', 'success')
-            return redirect(url_for('show_one_subject', sub_id=sub_id))
-        else:
-            flash('يجب إدخال محتوى التعليق', 'danger')
-    
-    return render_template("main/show_subject.html", article=article, comments=comments)
+    if sub_id <= 0:
+        return redirect(url_for("index"))
 
+    article = (
+        Article.query.options(
+            joinedload(Article.author),
+            joinedload(Article.category),
+        )
+        .filter(Article.id == sub_id)
+        .first_or_404()
+    )
+    if not article.is_approved:
+        flash("الموضوع في انتظار الموافقة على النشر من قبل المدير", "warning")
+        return redirect(url_for("index"))
+
+    comments = (
+        Comment.query.options(joinedload(Comment.user))
+        .filter_by(article_id=sub_id)
+        .order_by(Comment.created_at.asc(), Comment.id.asc())
+        .all()
+    )
+
+    if request.method == "POST":
+        current_user = _get_active_session_user()
+        if current_user is None:
+            flash("يجب تسجيل الدخول لتتمكن من إضافة تعليق", "danger")
+            return redirect(url_for("login"))
+
+        content = request.form.get("content", "").strip()
+        if not content:
+            flash("يجب إدخال محتوى التعليق", "danger")
+            return redirect(url_for("show_one_subject", sub_id=sub_id))
+
+        new_comment = Comment(
+            user_id=current_user["id"],
+            article_id=sub_id,
+            content=content,
+        )
+        db.session.add(new_comment)
+        if _commit_or_rollback("حدث خطأ أثناء إضافة التعليق"):
+            flash("تمت إضافة التعليق بنجاح", "success")
+        return redirect(url_for("show_one_subject", sub_id=sub_id))
+
+    return render_template(
+        "main/show_subject.html", article=article, comments=comments
+    )
 
 
 @app.route("/author/subjects")
+@role_required("author")
 def show_my_subjects():
-     # التحقق من تسجيل الدخول
-     if 'user' not in session or session.get('user')['role'] != 'author' :
-          return redirect(url_for('login'))  
-     
-     subjects = Article.query.filter(
-          Article.author_id == int(session.get("user")['id']
-     )).all()
-
-     return render_template("main/show_my_subjects.html", subjects=subjects)
+    current_user = _get_active_session_user()
+    subjects = (
+        Article.query.options(joinedload(Article.category))
+        .filter(Article.author_id == current_user["id"])
+        .order_by(Article.created_at.desc(), Article.id.desc())
+        .all()
+    )
+    return render_template("main/show_my_subjects.html", subjects=subjects)
 
 
 @app.route("/user/comments")
+@login_required
 def show_my_comments():
-     # التحقق من تسجيل الدخول
-     if 'user' not in session  :
-          return redirect(url_for('login'))  
-     
-     comments = Comment.query.filter(
-          Comment.user_id == int(session.get("user")['id']
-     )).all()
+    current_user = _get_active_session_user()
+    comments = (
+        Comment.query.options(joinedload(Comment.article))
+        .filter(Comment.user_id == current_user["id"])
+        .order_by(Comment.created_at.desc(), Comment.id.desc())
+        .all()
+    )
+    return render_template("main/show_my_comments.html", comments=comments)
 
-     return render_template("main/show_my_comments.html", comments=comments)
 
-
-@app.route("/user/comments/delete/<comm_id>")
+@app.route("/user/comments/delete/<int:comm_id>")
+@login_required
 def delete_my_comment(comm_id):
-     # التحقق من تسجيل الدخول
-     if 'user' not in session  :
-          return redirect(url_for('login'))  
-     
-     comment = Comment.query.get_or_404(comm_id)
-     if not comment.user_id == session.get("user")['id']:
-          flash("غير مصرح بالدخول",'success')
-          return redirect(url_for("show_my_comments"))
-     db.session.delete(comment)
-     db.session.commit()
-     flash("تم حذف التعليق بنجاح",'success')
-     return redirect(url_for("show_my_comments"))
+    if comm_id <= 0:
+        return redirect(url_for("show_my_comments"))
+
+    current_user = _get_active_session_user()
+    comment = Comment.query.get_or_404(comm_id)
+    if comment.user_id != current_user["id"]:
+        flash("غير مصرح بالدخول", "danger")
+        return redirect(url_for("show_my_comments"))
+
+    db.session.delete(comment)
+    if _commit_or_rollback("حدث خطأ أثناء حذف التعليق"):
+        flash("تم حذف التعليق بنجاح", "success")
+    return redirect(url_for("show_my_comments"))
 
 
-# function to get all categories
-def get_categories():
-    categories = Category.query.all()
-    return categories
-
-
-
-
-@app.route("/author/subjects/add",methods=['GET','POST'])
+@app.route("/author/subjects/add", methods=["GET", "POST"])
+@role_required("author")
 def author_add_subject():
-     # التحقق من تسجيل الدخول
-     if 'user' not in session or session.get('user')['role'] != 'author' :
-          return redirect(url_for('login'))  
-     
-     error = False
-     categories = get_categories()
-   
+    current_user = _get_active_session_user()
+    categories = get_categories()
 
-     if request.method == "POST":
-          form_data    = request.form.to_dict()
+    if request.method == "POST":
+        title = request.form.get("title", "").strip()
+        content = request.form.get("content", "").strip()
+        category_id = _parse_valid_category_id(request.form.get("category_id"))
 
-          for input in form_data:
-               if form_data[input].strip() == '':
-                    error='empty input'
-                    break
+        if not title or not content or category_id is None:
+            flash("يجب إدخال العنوان والمحتوى واختيار تصنيف صحيح", "danger")
+            return redirect(url_for("author_add_subject"))
 
-          if error == 'empty input':
-               flash("يجب ادخال كل من العنوان والمحتوى","danger")
-               return redirect(request.url)
+        saved_image = _save_upload(
+            request.files.get("image"), "img/uploads", ALLOWED_IMAGE_EXTENSIONS
+        )
+        if saved_image is False:
+            flash("صيغة الصورة غير مدعومة", "danger")
+            return redirect(url_for("author_add_subject"))
 
-               
-          # if there an image
-          if  request.files.get("image",None):
-               image = request.files["image"]
-               image_name = secure_filename(image.filename)
-               random_number = random.randint(1, 1000000)
-               image_name = f"{random_number}_{image_name}"
-               images_folder = os.path.join(app.static_folder, "img/uploads/")
-               #os.makedirs(images_folder, exist_ok=True)
-               image.save(os.path.join(images_folder, image_name))
-               image_url = url_for("static", filename=f"img/uploads/{image_name}", _external=True)
-               form_data['image'] = image_name
+        saved_audio = _save_upload(
+            request.files.get("audio"), "audio/uploads", ALLOWED_AUDIO_EXTENSIONS
+        )
+        if saved_audio is False:
+            flash("صيغة الملف الصوتي غير مدعومة", "danger")
+            if saved_image:
+                _delete_upload(saved_image, "img/uploads")
+            return redirect(url_for("author_add_subject"))
 
-          # if there an audio
-          if request.files.get("audio",None):
-               audio = request.files["audio"]
-               audio_name = secure_filename(audio.filename)
-               random_number = random.randint(1, 1000000)
-               audio_name = f"{random_number}_{audio_name}"
-               audio_folder = os.path.join(app.static_folder, "audio/uploads/")
-               #os.makedirs(images_folder, exist_ok=True)
-               audio.save(os.path.join(audio_folder, audio_name))
-               audio_url = url_for("static", filename=f"audio/uploads/{audio_name}", _external=True)
-               form_data['audio'] = audio_name
-          
-          form_data['author'] = session['user']['id']
-          article = Article(
+        article = Article(
+            title=title,
+            content=content,
+            category_id=category_id,
+            author_id=current_user["id"],
+            image=saved_image or "none",
+            audio=saved_audio or "none",
+        )
 
-               title       = form_data.get('title'),
-               content     = form_data.get('content'),
-               category_id = form_data.get('category_id'),
-               author_id   = form_data.get('author'),
-               image       = form_data.get("image","none"),
-               audio       = form_data.get("audio","none"),
-          )
+        db.session.add(article)
+        if not _commit_or_rollback("حدث خطأ أثناء حفظ المقالة"):
+            if saved_image:
+                _delete_upload(saved_image, "img/uploads")
+            if saved_audio:
+                _delete_upload(saved_audio, "audio/uploads")
+            return redirect(url_for("author_add_subject"))
 
-          db.session.add(article)
-          db.session.commit()
-          flash("تم اضافة الموضوع ولكنه في انتظار موافقة المدير", 'success')      
-          return redirect(url_for("show_my_subjects"))
-     return render_template("main/author_add_subject.html", categories=categories)
+        flash("تم اضافة الموضوع ولكنه في انتظار موافقة المدير", "success")
+        return redirect(url_for("show_my_subjects"))
+
+    return render_template("main/author_add_subject.html", categories=categories)
 
 
-
-
-@app.route("/author/subjects/update/<sub_id>",methods=["GET","POST"])
+@app.route("/author/subjects/update/<int:sub_id>", methods=["GET", "POST"])
+@role_required("author")
 def author_update_subject(sub_id):
-    # check if user logged in and is admin
-    if not 'user' in session or session.get('user')['role'] != 'author':
-        return redirect(url_for("index"))
-    
-    # get the article by its ID
+    if sub_id <= 0:
+        return redirect(url_for("show_my_subjects"))
 
+    current_user = _get_active_session_user()
     article = Article.query.get_or_404(sub_id)
 
-    if not article.author_id == session.get('user')['id']:
-         flash("غير مصرح بالدخول",'danger')
-         return redirect("show_my_subjects")
-    
+    if article.author_id != current_user["id"]:
+        flash("غير مصرح بالدخول", "danger")
+        return redirect(url_for("show_my_subjects"))
+
     categories = get_categories()
-    
+
     if request.method == "POST":
-        form_data = request.form.to_dict()
-        
-        for input in form_data:
-            if form_data[input].strip() == '':
-                flash("يجب ادخال جميع الحقول", "danger")
-                return redirect(request.url)
-        
-        # if there is a new image
-        if request.files.get("image", None):
-            image = request.files["image"]
-            image_name = secure_filename(image.filename)
-            random_number = random.randint(1, 1000000)
-            image_name = f"{random_number}_{image_name}"
-            images_folder = os.path.join(app.static_folder, "img/uploads/")
-            
-            # delete the old image if exists
-            if article.image != "none":
-                old_image_path = os.path.join(images_folder, article.image)
-                if os.path.exists(old_image_path):
-                    os.remove(old_image_path)
-            
-            image.save(os.path.join(images_folder, image_name))
-            form_data['image'] = image_name
-        # if there is no new image
-        else:
-            form_data['image'] = article.image
-        
-        # if there is a new audio
-        if request.files.get("audio", None):
-            audio = request.files["audio"]
-            audio_name = secure_filename(audio.filename)
-            random_number = random.randint(1, 1000000)
-            audio_name = f"{random_number}_{audio_name}"
-            audio_folder = os.path.join(app.static_folder, "audio/uploads/")
-            
-            # delete the old audio if exists
-            if article.audio != "none":
-                old_audio_path = os.path.join(audio_folder, article.audio)
-                if os.path.exists(old_audio_path):
-                    os.remove(old_audio_path)
-            
-            audio.save(os.path.join(audio_folder, audio_name))
-            form_data['audio'] = audio_name
-        # if there is no new audio
-        else:
-            form_data['audio'] = article.audio
-        
-        # update the article with the new data
-        article.title = form_data['title']
+        title = request.form.get("title", "").strip()
+        content = request.form.get("content", "").strip()
+        category_id = _parse_valid_category_id(request.form.get("category_id"))
+
+        if not title or not content or category_id is None:
+            flash("يجب إدخال جميع الحقول واختيار تصنيف صحيح", "danger")
+            return redirect(url_for("author_update_subject", sub_id=sub_id))
+
+        new_image = _save_upload(
+            request.files.get("image"), "img/uploads", ALLOWED_IMAGE_EXTENSIONS
+        )
+        if new_image is False:
+            flash("صيغة الصورة غير مدعومة", "danger")
+            return redirect(url_for("author_update_subject", sub_id=sub_id))
+
+        new_audio = _save_upload(
+            request.files.get("audio"), "audio/uploads", ALLOWED_AUDIO_EXTENSIONS
+        )
+        if new_audio is False:
+            flash("صيغة الملف الصوتي غير مدعومة", "danger")
+            if new_image:
+                _delete_upload(new_image, "img/uploads")
+            return redirect(url_for("author_update_subject", sub_id=sub_id))
+
+        old_image = article.image
+        old_audio = article.audio
+
+        article.title = title
         article.is_approved = False
-        article.content = form_data['content']
-        article.category_id = form_data['category_id']
-        article.image = form_data.get("image", "none")
-        article.audio = form_data.get("audio", "none")
-        
-        db.session.commit()
+        article.content = content
+        article.category_id = category_id
+        if new_image:
+            article.image = new_image
+        if new_audio:
+            article.audio = new_audio
+
+        if not _commit_or_rollback("حدث خطأ أثناء تحديث المقالة"):
+            if new_image:
+                _delete_upload(new_image, "img/uploads")
+            if new_audio:
+                _delete_upload(new_audio, "audio/uploads")
+            return redirect(url_for("author_update_subject", sub_id=sub_id))
+
+        if new_image:
+            _delete_upload(old_image, "img/uploads")
+        if new_audio:
+            _delete_upload(old_audio, "audio/uploads")
+
         flash("تم تحديث المقالة ولكن التغيير في انتظار الاعتماد من المدير", "success")
         return redirect(url_for("show_my_subjects"))
-    
+
     return render_template(
         "main/author_update_subject.html",
         article=article,
-        categories=categories
-        )
-
+        categories=categories,
+    )
 
 
 @app.route("/search")
 def search():
-    search_key = request.args.get("q")
-    results = Article.query.filter(
-         Article.title.ilike(
-         f"%{search_key}%"
-         )).all()
-    results_num = len(results)
-    return render_template("main/search_results.html", results=results,num=results_num)
-
-
-
-
+    search_key = request.args.get("q", "").strip()
+    if not search_key:
+        results = []
+    else:
+        results = (
+            Article.query.options(
+                joinedload(Article.author),
+                joinedload(Article.category),
+            )
+            .filter(
+                Article.is_approved == True,
+                Article.title.ilike(f"%{search_key}%"),
+            )
+            .order_by(Article.created_at.desc(), Article.id.desc())
+            .all()
+        )
+    return render_template(
+        "main/search_results.html", results=results, num=len(results)
+    )
 
 
 @app.errorhandler(500)
 def internal_server_error(e):
-    # قم بتنفيذ الإجراءات المناسبة للتعامل مع الخطأ هنا
-    # على سبيل المثال، يمكنك إظهار صفحة خاصة لخطأ 500 للمستخدم
+    db.session.rollback()
+    if app.debug:
+        raise e
     return redirect(url_for("index"))
-
-
-
