@@ -1,3 +1,4 @@
+from functools import wraps
 import os
 import random
 import re
@@ -9,169 +10,315 @@ from flask import (
     session,
     url_for,
 )
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import joinedload
 from werkzeug.utils import secure_filename
 from app import app, bcrypt
-from app.models import *
+from app.models import db, User, Role, Category, Article, Comment
+
+ALLOWED_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
+ALLOWED_AUDIO_EXTENSIONS = {"mp3", "wav", "ogg", "m4a"}
 
 
 def validate_email(email):
-    # Validate basic email syntax
-    pattern = r'^[\w\.-]+@[\w\.-]+\.\w+$'
-    return bool(re.match(pattern, email))
+    pattern = r"^[\w\.-]+@[\w\.-]+\.\w+$"
+    return bool(re.match(pattern, (email or "").strip()))
 
 
-def _is_admin():
-    # Verify authenticated admin session
-    return 'user' in session and session.get('user', {}).get('role') == 'admin'
+def _has_allowed_extension(filename, allowed_extensions):
+    if not filename or "." not in filename:
+        return False
+    ext = filename.rsplit(".", 1)[1].strip().lower()
+    return ext in allowed_extensions
+
+
+def _get_active_admin():
+    sess_user = session.get("user")
+    if not isinstance(sess_user, dict) or not sess_user.get("id"):
+        session.pop("user", None)
+        return None
+
+    try:
+        uid = int(sess_user["id"])
+    except (ValueError, TypeError):
+        session.pop("user", None)
+        return None
+
+    db_user = User.query.options(joinedload(User.role)).get(uid)
+    if not db_user or not db_user.is_active or not db_user.role or db_user.role.title != "admin":
+        session.pop("user", None)
+        return None
+
+    session["user"] = {
+        "id": db_user.id,
+        "first_name": db_user.first_name or "",
+        "name": f"{db_user.first_name or ''} {db_user.last_name or ''}".strip(),
+        "email": db_user.email,
+        "role": db_user.role.title,
+    }
+    return session["user"]
+
+
+def admin_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if _get_active_admin() is None:
+            flash("غير مصرح بالدخول", "danger")
+            return redirect(url_for("index"))
+        return f(*args, **kwargs)
+
+    return decorated_function
+
+
+def _save_upload(file_storage, subfolder, allowed_extensions=None):
+    if not file_storage or not getattr(file_storage, "filename", None):
+        return None
+
+    raw_name = file_storage.filename.strip()
+    if not raw_name:
+        return None
+
+    safe_name = secure_filename(raw_name)
+    if not safe_name or safe_name.strip(".") == "":
+        return False
+
+    if allowed_extensions is not None and not _has_allowed_extension(
+        safe_name, allowed_extensions
+    ):
+        return False
+
+    unique_name = f"{random.randint(1, 1000000)}_{safe_name}"
+    target_folder = os.path.join(app.static_folder, subfolder)
+    os.makedirs(target_folder, exist_ok=True)
+    file_storage.save(os.path.join(target_folder, unique_name))
+    return unique_name
+
+
+def _delete_upload(filename, subfolder):
+    if not filename or filename == "none":
+        return
+    safe_filename = os.path.basename(filename)
+    if not safe_filename or safe_filename != filename:
+        return
+    file_path = os.path.join(app.static_folder, subfolder, safe_filename)
+    if os.path.isfile(file_path):
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+
+
+def _parse_valid_category_id(raw_value):
+    try:
+        cat_id = int(str(raw_value or "").strip())
+    except (ValueError, TypeError):
+        return None
+    if cat_id <= 0:
+        return None
+    category = Category.query.get(cat_id)
+    return category.id if category else None
+
+
+def _commit_or_rollback(error_message="حدث خطأ أثناء حفظ البيانات"):
+    try:
+        db.session.commit()
+        return True
+    except SQLAlchemyError:
+        db.session.rollback()
+        flash(error_message, "danger")
+        return False
+
+
+def _is_primary_admin(user):
+    return user.role_id == 1 or (user.role and user.role.title == "admin" and user.id == 1)
 
 
 # Users module
 
 @app.route("/users")
+@admin_required
 def show_users():
-    if not _is_admin():
-        return redirect(url_for("index"))
-
-    users = User.query.all()
+    users = (
+        User.query.options(joinedload(User.role))
+        .order_by(User.id.asc())
+        .all()
+    )
     return render_template("admin/users.html", users=users)
 
 
-@app.route("/activate/<user_id>")
+@app.route("/activate/<int:user_id>")
+@admin_required
 def activate(user_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
-
     user = User.query.get_or_404(user_id)
     user.is_active = True
-    db.session.commit()
-    flash("تم تفعيل المستخدم بنجـاح", "success")
+    if _commit_or_rollback("حدث خطأ أثناء تفعيل المستخدم"):
+        flash("تم تفعيل المستخدم بنجـاح", "success")
     return redirect(url_for("show_users"))
 
 
-@app.route("/deactivate/<user_id>")
+@app.route("/deactivate/<int:user_id>")
+@admin_required
 def deactivate(user_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
+    current_admin = _get_active_admin()
+    user = User.query.options(joinedload(User.role)).get_or_404(user_id)
 
-    user = User.query.get_or_404(user_id)
-    if user.role_id == 1:
+    if _is_primary_admin(user) or user.id == current_admin["id"]:
         flash("لا يمكنك الغاء تفعيل المدير", "warning")
         return redirect(url_for("show_users"))
 
     user.is_active = False
-    db.session.commit()
-    flash("تم الغاء تفعيل المستخدم بنجـاح", "success")
+    if _commit_or_rollback("حدث خطأ أثناء إلغاء تفعيل المستخدم"):
+        flash("تم الغاء تفعيل المستخدم بنجـاح", "success")
     return redirect(url_for("show_users"))
 
 
-@app.route("/users/delete/<user_id>")
+@app.route("/users/delete/<int:user_id>")
+@admin_required
 def delete_user(user_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
+    current_admin = _get_active_admin()
+    user = User.query.options(joinedload(User.role)).get_or_404(user_id)
 
-    user = User.query.get_or_404(user_id)
-    if user.role_id == 1:
+    if _is_primary_admin(user) or user.id == current_admin["id"]:
         flash("لا يمكنك حذف حساب المدير", "warning")
         return redirect(url_for("show_users"))
 
-    # Posts and comments stay via SET NULL foreign keys
     db.session.delete(user)
-    db.session.commit()
-
-    flash("تم حذف المستخدم بنجـاح", "success")
+    if _commit_or_rollback("حدث خطأ أثناء حذف المستخدم"):
+        flash("تم حذف المستخدم بنجـاح", "success")
     return redirect(url_for("show_users"))
 
 
-@app.route("/users/add", methods=['GET', 'POST'])
+@app.route("/users/add", methods=["GET", "POST"])
+@admin_required
 def add_user():
-    if not _is_admin():
-        return redirect(url_for("index"))
+    roles = Role.query.order_by(Role.id.asc()).all()
+    role_ids = {role.id for role in roles}
 
-    error = ''
-    roles = Role.query.all()
-    role_ids = [role.id for role in roles]
+    if request.method == "POST":
+        form_data = {
+            "first_name": request.form.get("first_name", "").strip(),
+            "last_name": request.form.get("last_name", "").strip(),
+            "email": request.form.get("email", "").strip().lower(),
+            "password": request.form.get("password", ""),
+            "user_role": request.form.get("user_role", "").strip(),
+        }
 
-    if request.method == 'POST':
-        form_data = request.form.to_dict()
+        error = ""
+        selected_role_id = None
 
-        for key in form_data:
-            if form_data[key].strip() == '':
-                error = 'empty input'
-                break
+        if any(value == "" for value in form_data.values()):
+            error = "empty input"
+        elif not validate_email(form_data["email"]):
+            error = "invalid email"
+        elif User.query.filter(User.email.ilike(form_data["email"])).first():
+            error = "used email"
+        else:
+            try:
+                selected_role_id = int(form_data["user_role"])
+                if selected_role_id not in role_ids:
+                    error = "role error"
+            except (ValueError, TypeError):
+                error = "role error"
 
-        email_to_check = User.query.filter(User.email == form_data.get('email', '')).first()
-        if email_to_check:
-            error = 'used email'
-        if not validate_email(form_data.get('email', '')):
-            error = 'invalid email'
-
-        if error in ('empty input', 'invalid email', 'used email'):
+        if error:
+            messages = {
+                "empty input": "من فضلك املأ جميع الحقول المطلوبة",
+                "invalid email": "صيغة البريد الإلكتروني غير صحيحة",
+                "used email": "هذا البريد الإلكتروني مستخدم بالفعل",
+                "role error": "الدور الوظيفي المختار غير صحيح",
+            }
+            flash(messages[error], "danger")
             return render_template(
-                "main/signup.html",
+                "admin/add_user.html",
                 error=error,
                 form_data=form_data,
-                roles=roles
+                roles=roles,
             )
 
-        try:
-            user_role = int(form_data.get('user_role', -1))
-        except (ValueError, TypeError):
-            user_role = -1
+        hashed_password = bcrypt.generate_password_hash(
+            form_data["password"]
+        ).decode("utf-8")
 
-        if user_role not in role_ids:
-            return render_template(
-                "main/signup.html",
-                error='role error',
-                form_data=form_data,
-                roles=roles
-            )
-
-        hashed_password = bcrypt.generate_password_hash(form_data['password']).decode('utf-8')
         user = User(
-            first_name=form_data['first_name'].strip(),
-            last_name=form_data['last_name'].strip(),
-            email=form_data['email'].strip(),
+            first_name=form_data["first_name"],
+            last_name=form_data["last_name"],
+            email=form_data["email"],
             password=hashed_password,
-            role_id=user_role
+            role_id=selected_role_id,
         )
         db.session.add(user)
-        db.session.commit()
+        if not _commit_or_rollback("حدث خطأ أثناء إضافة المستخدم"):
+            return render_template(
+                "admin/add_user.html",
+                form_data=form_data,
+                roles=roles,
+            )
 
-        flash('تم إضافة مستخدم جديد بنجاح', "success")
+        flash("تم إضافة مستخدم جديد بنجاح", "success")
         return redirect(url_for("show_users"))
 
     return render_template("admin/add_user.html", roles=roles)
 
 
-@app.route("/users/update/<user_id>", methods=['GET', 'POST'])
+@app.route("/users/update/<int:user_id>", methods=["GET", "POST"])
+@admin_required
 def update_user(user_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
+    current_admin = _get_active_admin()
+    roles = Role.query.order_by(Role.id.asc()).all()
+    role_ids = {role.id for role in roles}
+    user = User.query.options(joinedload(User.role)).get_or_404(user_id)
 
-    roles = Role.query.all()
-    user = User.query.get_or_404(user_id)
+    if request.method == "POST":
+        first_name = request.form.get("first_name", "").strip()
+        last_name = request.form.get("last_name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        raw_role = request.form.get("user_role", "").strip()
 
-    if request.method == 'POST':
-        form_data = request.form.to_dict()
-        data_to_update = {}
+        if first_name:
+            user.first_name = first_name
+        if last_name:
+            user.last_name = last_name
 
-        for key, val in form_data.items():
-            cleaned = val.strip()
-            if cleaned != '':
-                data_to_update[key] = cleaned
+        if email and email != user.email.lower():
+            if not validate_email(email):
+                flash("صيغة البريد الإلكتروني غير صحيحة", "danger")
+                return render_template("admin/update_user.html", user=user, roles=roles)
 
-        for key, value in data_to_update.items():
-            if key not in ('password', 'user_role') and hasattr(user, key):
-                setattr(user, key, value)
+            existing = User.query.filter(
+                User.email.ilike(email),
+                User.id != user.id,
+            ).first()
+            if existing:
+                flash("هذا البريد الإلكتروني مستخدم لحساب آخر", "danger")
+                return render_template("admin/update_user.html", user=user, roles=roles)
 
-        if 'password' in data_to_update:
-            user.password = bcrypt.generate_password_hash(data_to_update['password']).decode('utf-8')
+            user.email = email
 
-        if 'user_role' in data_to_update:
-            user.role_id = int(data_to_update['user_role'])
+        if password:
+            user.password = bcrypt.generate_password_hash(password).decode("utf-8")
 
-        db.session.commit()
-        flash('تم تحديث بيانات  المستخدم بنجاح', "success")
+        if raw_role:
+            try:
+                new_role_id = int(raw_role)
+            except (ValueError, TypeError):
+                flash("الدور الوظيفي المختار غير صحيح", "danger")
+                return render_template("admin/update_user.html", user=user, roles=roles)
+
+            if new_role_id not in role_ids:
+                flash("الدور الوظيفي المختار غير صحيح", "danger")
+                return render_template("admin/update_user.html", user=user, roles=roles)
+
+            if (_is_primary_admin(user) or user.id == current_admin["id"]) and new_role_id != user.role_id:
+                flash("لا يمكن تغيير دور المدير الأساسي أو حسابك الحالي", "warning")
+                return render_template("admin/update_user.html", user=user, roles=roles)
+
+            user.role_id = new_role_id
+
+        if not _commit_or_rollback("حدث خطأ أثناء تحديث بيانات المستخدم"):
+            return render_template("admin/update_user.html", user=user, roles=roles)
+
+        flash("تم تحديث بيانات المستخدم بنجاح", "success")
         return redirect(url_for("show_users"))
 
     return render_template("admin/update_user.html", user=user, roles=roles)
@@ -180,8 +327,7 @@ def update_user(user_id):
 # Categories module
 
 def get_categories():
-    # Fetch all categories
-    return Category.query.all()
+    return Category.query.order_by(Category.id.asc()).all()
 
 
 @app.context_processor
@@ -190,268 +336,282 @@ def inject_categories():
 
 
 @app.route("/categories")
+@admin_required
 def show_categories():
-    if not _is_admin():
-        return redirect(url_for("index"))
-
     categories = get_categories()
     return render_template("admin/categories.html", categories=categories)
 
 
-@app.route("/categories/delete/<cat_id>")
+@app.route("/categories/delete/<int:cat_id>")
+@admin_required
 def delete_category(cat_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
-
     category = Category.query.get_or_404(cat_id)
-    # Related articles remain with category_id set to NULL
     db.session.delete(category)
-    db.session.commit()
-
-    flash("تم حذف الفئة بنجـاح", "success")
+    if _commit_or_rollback("حدث خطأ أثناء حذف الفئة"):
+        flash("تم حذف الفئة بنجـاح", "success")
     return redirect(url_for("show_categories"))
 
 
-@app.route("/categories/add", methods=['GET', 'POST'])
+@app.route("/categories/add", methods=["GET", "POST"])
+@admin_required
 def add_category():
-    if not _is_admin():
-        return redirect(url_for("index"))
+    if request.method == "POST":
+        category_title = request.form.get("title", "").strip()
+        if not category_title:
+            flash("من فضلك ادخل اسم الفئة", "danger")
+            return redirect(url_for("add_category"))
 
-    if request.method == 'POST':
-        category_title = request.form.get('title', '').strip()
-        if category_title == '':
-            flash("من فضلك ادخل اسم الفئة", 'danger')
+        if Category.query.filter(Category.title.ilike(category_title)).first():
+            flash("هذه الفئة موجودة بالفعل", "warning")
             return redirect(url_for("add_category"))
 
         category = Category(title=category_title)
         db.session.add(category)
-        db.session.commit()
-        flash("تم إضافة الفئة بنجـاح", 'success')
-        return redirect(url_for("show_categories"))
+        if _commit_or_rollback("حدث خطأ أثناء إضافة الفئة"):
+            flash("تم إضافة الفئة بنجـاح", "success")
+            return redirect(url_for("show_categories"))
 
     return render_template("admin/add_category.html")
 
 
-@app.route("/categories/update/<cat_id>", methods=['GET', 'POST'])
+@app.route("/categories/update/<int:cat_id>", methods=["GET", "POST"])
+@admin_required
 def update_category(cat_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
-
     category = Category.query.get_or_404(cat_id)
     if request.method == "POST":
-        category_title = request.form.get('title', '').strip()
-        if category_title == '' or category_title == category.title:
-            flash("لم يتم وضع اسم جديد للفئة", 'warning')
+        category_title = request.form.get("title", "").strip()
+        if not category_title or category_title == category.title:
+            flash("لم يتم وضع اسم جديد للفئة", "warning")
+            return redirect(url_for("update_category", cat_id=category.id))
+
+        duplicate = Category.query.filter(
+            Category.title.ilike(category_title),
+            Category.id != category.id,
+        ).first()
+        if duplicate:
+            flash("يوجد فئة أخرى بنفس الاسم", "warning")
             return redirect(url_for("update_category", cat_id=category.id))
 
         category.title = category_title
-        db.session.commit()
-        flash("تم تحديث اسم الفئة بنجاح", 'success')
-        return redirect(url_for("show_categories"))
+        if _commit_or_rollback("حدث خطأ أثناء تحديث الفئة"):
+            flash("تم تحديث اسم الفئة بنجاح", "success")
+            return redirect(url_for("show_categories"))
 
     return render_template("admin/update_category.html", category=category)
 
 
 # Subjects module
 
-@app.route("/subjects/add", methods=['GET', 'POST'])
+@app.route("/subjects/add", methods=["GET", "POST"])
+@admin_required
 def add_subject():
-    if not _is_admin():
-        return redirect(url_for("index"))
-
+    current_admin = _get_active_admin()
     categories = get_categories()
     if len(categories) < 1:
-        flash("برجاء ادخل الفئات اولا", 'danger')
+        flash("برجاء ادخل الفئات اولا", "danger")
         return redirect(url_for("add_category"))
 
     if request.method == "POST":
-        form_data = request.form.to_dict()
+        title = request.form.get("title", "").strip()
+        content = request.form.get("content", "").strip()
+        category_id = _parse_valid_category_id(request.form.get("category_id"))
 
-        for _, val in form_data.items():
-            if val.strip() == '':
-                flash("يجب ادخال كل من العنوان والمحتوى", "danger")
-                return redirect(request.url)
+        if not title or not content or category_id is None:
+            flash("يجب إدخال العنوان والمحتوى واختيار تصنيف صحيح", "danger")
+            return redirect(url_for("add_subject"))
 
-        image_name = 'none'
-        if request.files.get("image", None):
-            image = request.files["image"]
-            if image.filename:
-                safe_img = secure_filename(image.filename)
-                image_name = f"{random.randint(1, 1000000)}_{safe_img}"
-                images_folder = os.path.join(app.static_folder, "img/uploads/")
-                os.makedirs(images_folder, exist_ok=True)
-                image.save(os.path.join(images_folder, image_name))
+        saved_image = _save_upload(
+            request.files.get("image"), "img/uploads", ALLOWED_IMAGE_EXTENSIONS
+        )
+        if saved_image is False:
+            flash("صيغة الصورة غير مدعومة", "danger")
+            return redirect(url_for("add_subject"))
 
-        audio_name = 'none'
-        if request.files.get("audio", None):
-            audio = request.files["audio"]
-            if audio.filename:
-                safe_aud = secure_filename(audio.filename)
-                audio_name = f"{random.randint(1, 1000000)}_{safe_aud}"
-                audio_folder = os.path.join(app.static_folder, "audio/uploads/")
-                os.makedirs(audio_folder, exist_ok=True)
-                audio.save(os.path.join(audio_folder, audio_name))
+        saved_audio = _save_upload(
+            request.files.get("audio"), "audio/uploads", ALLOWED_AUDIO_EXTENSIONS
+        )
+        if saved_audio is False:
+            flash("صيغة الملف الصوتي غير مدعومة", "danger")
+            if saved_image:
+                _delete_upload(saved_image, "img/uploads")
+            return redirect(url_for("add_subject"))
 
         article = Article(
-            title=form_data.get('title'),
-            content=form_data.get('content'),
+            title=title,
+            content=content,
             is_approved=True,
-            category_id=form_data.get('category_id'),
-            author_id=session['user']['id'],
-            image=image_name,
-            audio=audio_name,
+            category_id=category_id,
+            author_id=current_admin["id"],
+            image=saved_image or "none",
+            audio=saved_audio or "none",
         )
 
         db.session.add(article)
-        db.session.commit()
-        flash("تم اضافة الموضوع بنجاح", 'success')
+        if not _commit_or_rollback("حدث خطأ أثناء إضافة الموضوع"):
+            if saved_image:
+                _delete_upload(saved_image, "img/uploads")
+            if saved_audio:
+                _delete_upload(saved_audio, "audio/uploads")
+            return redirect(url_for("add_subject"))
+
+        flash("تم اضافة الموضوع بنجاح", "success")
         return redirect(url_for("show_subjects"))
 
     return render_template("admin/subjects/add_subject.html", categories=categories)
 
 
 @app.route("/subjects")
+@admin_required
 def show_subjects():
-    if not _is_admin():
-        return redirect(url_for("index"))
-
-    subjects = Article.query.order_by(Article.created_at.desc()).all()
+    subjects = (
+        Article.query.options(
+            joinedload(Article.author),
+            joinedload(Article.category),
+        )
+        .order_by(Article.created_at.desc(), Article.id.desc())
+        .all()
+    )
     return render_template("admin/subjects/show_subjects.html", subjects=subjects)
 
 
-@app.route("/subjects/<sub_id>", methods=['GET', 'POST'])
+@app.route("/subjects/<int:sub_id>", methods=["GET", "POST"])
+@admin_required
 def see_one_subject(sub_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
-
-    article = Article.query.get_or_404(sub_id)
-    comments = Comment.query.filter_by(article_id=sub_id).order_by(Comment.created_at.desc()).all()
+    article = (
+        Article.query.options(
+            joinedload(Article.author),
+            joinedload(Article.category),
+        )
+        .filter(Article.id == sub_id)
+        .first_or_404()
+    )
+    comments = (
+        Comment.query.options(joinedload(Comment.user))
+        .filter_by(article_id=sub_id)
+        .order_by(Comment.created_at.desc(), Comment.id.desc())
+        .all()
+    )
     return render_template("main/show_subject.html", article=article, comments=comments)
 
 
-@app.route("/subjects/delete/<sub_id>")
+@app.route("/subjects/delete/<int:sub_id>")
+@admin_required
 def delete_subject(sub_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
-
     article = Article.query.get_or_404(sub_id)
-    if article.image != 'none':
-        image_path = os.path.join(app.static_folder, f"img/uploads/{article.image}")
-        if os.path.exists(image_path):
-            os.remove(image_path)
-
-    if article.audio != 'none':
-        audio_path = os.path.join(app.static_folder, f"audio/uploads/{article.audio}")
-        if os.path.exists(audio_path):
-            os.remove(audio_path)
+    old_image = article.image
+    old_audio = article.audio
 
     db.session.delete(article)
-    db.session.commit()
-    flash("تم حذف الموضوع بنجاح", 'success')
+    if _commit_or_rollback("حدث خطأ أثناء حذف الموضوع"):
+        _delete_upload(old_image, "img/uploads")
+        _delete_upload(old_audio, "audio/uploads")
+        flash("تم حذف الموضوع بنجاح", "success")
     return redirect(url_for("show_subjects"))
 
 
-@app.route("/subjects/update/<sub_id>", methods=['GET', 'POST'])
+@app.route("/subjects/update/<int:sub_id>", methods=["GET", "POST"])
+@admin_required
 def update_subject(sub_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
-
     article = Article.query.get_or_404(sub_id)
     categories = get_categories()
 
     if request.method == "POST":
-        form_data = request.form.to_dict()
+        title = request.form.get("title", "").strip()
+        content = request.form.get("content", "").strip()
+        category_id = _parse_valid_category_id(request.form.get("category_id"))
 
-        for _, val in form_data.items():
-            if val.strip() == '':
-                flash("يجب ادخال جميع الحقول", "danger")
-                return redirect(request.url)
+        if not title or not content or category_id is None:
+            flash("يجب إدخال جميع الحقول واختيار تصنيف صحيح", "danger")
+            return redirect(url_for("update_subject", sub_id=sub_id))
 
-        image_name = article.image
-        if request.files.get("image", None):
-            image = request.files["image"]
-            if image.filename:
-                safe_img = secure_filename(image.filename)
-                image_name = f"{random.randint(1, 1000000)}_{safe_img}"
-                images_folder = os.path.join(app.static_folder, "img/uploads/")
-                os.makedirs(images_folder, exist_ok=True)
-                if article.image != "none":
-                    old_image_path = os.path.join(images_folder, article.image)
-                    if os.path.exists(old_image_path):
-                        os.remove(old_image_path)
-                image.save(os.path.join(images_folder, image_name))
+        new_image = _save_upload(
+            request.files.get("image"), "img/uploads", ALLOWED_IMAGE_EXTENSIONS
+        )
+        if new_image is False:
+            flash("صيغة الصورة غير مدعومة", "danger")
+            return redirect(url_for("update_subject", sub_id=sub_id))
 
-        audio_name = article.audio
-        if request.files.get("audio", None):
-            audio = request.files["audio"]
-            if audio.filename:
-                safe_aud = secure_filename(audio.filename)
-                audio_name = f"{random.randint(1, 1000000)}_{safe_aud}"
-                audio_folder = os.path.join(app.static_folder, "audio/uploads/")
-                os.makedirs(audio_folder, exist_ok=True)
-                if article.audio != "none":
-                    old_audio_path = os.path.join(audio_folder, article.audio)
-                    if os.path.exists(old_audio_path):
-                        os.remove(old_audio_path)
-                audio.save(os.path.join(audio_folder, audio_name))
+        new_audio = _save_upload(
+            request.files.get("audio"), "audio/uploads", ALLOWED_AUDIO_EXTENSIONS
+        )
+        if new_audio is False:
+            flash("صيغة الملف الصوتي غير مدعومة", "danger")
+            if new_image:
+                _delete_upload(new_image, "img/uploads")
+            return redirect(url_for("update_subject", sub_id=sub_id))
 
-        article.title = form_data['title']
-        article.content = form_data['content']
-        article.category_id = form_data['category_id']
-        article.image = image_name
-        article.audio = audio_name
+        old_image = article.image
+        old_audio = article.audio
 
-        db.session.commit()
+        article.title = title
+        article.content = content
+        article.category_id = category_id
+        if new_image:
+            article.image = new_image
+        if new_audio:
+            article.audio = new_audio
+
+        if not _commit_or_rollback("حدث خطأ أثناء تحديث المقالة"):
+            if new_image:
+                _delete_upload(new_image, "img/uploads")
+            if new_audio:
+                _delete_upload(new_audio, "audio/uploads")
+            return redirect(url_for("update_subject", sub_id=sub_id))
+
+        if new_image:
+            _delete_upload(old_image, "img/uploads")
+        if new_audio:
+            _delete_upload(old_audio, "audio/uploads")
+
         flash("تم تحديث المقالة بنجاح", "success")
         return redirect(url_for("show_subjects"))
 
     return render_template(
         "admin/subjects/update_subject.html",
         article=article,
-        categories=categories
+        categories=categories,
     )
 
 
-@app.route("/subjects/approve/<sub_id>")
+@app.route("/subjects/approve/<int:sub_id>")
+@admin_required
 def approve_subject(sub_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
-
     subject = Article.query.get_or_404(sub_id)
     subject.is_approved = True
-    db.session.commit()
-    flash("تم اعتماد الموضوع للنشر ", 'success')
+    if _commit_or_rollback("حدث خطأ أثناء اعتماد الموضوع"):
+        flash("تم اعتماد الموضوع للنشر ", "success")
     return redirect(url_for("show_subjects"))
 
 
-@app.route("/subjects/disallow/<sub_id>")
+@app.route("/subjects/disallow/<int:sub_id>")
+@admin_required
 def disallow_subject(sub_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
-
     subject = Article.query.get_or_404(sub_id)
     subject.is_approved = False
-    db.session.commit()
-    flash("تم الغاء اعتماد الموضوع  ", 'success')
+    if _commit_or_rollback("حدث خطأ أثناء إلغاء اعتماد الموضوع"):
+        flash("تم الغاء اعتماد الموضوع  ", "success")
     return redirect(url_for("show_subjects"))
 
 
 @app.route("/comments")
+@admin_required
 def show_comments():
-    if not _is_admin():
-        return redirect(url_for("index"))
-
-    comments = Comment.query.order_by(Comment.created_at.desc()).all()
+    comments = (
+        Comment.query.options(
+            joinedload(Comment.user),
+            joinedload(Comment.article),
+        )
+        .order_by(Comment.created_at.desc(), Comment.id.desc())
+        .all()
+    )
     return render_template("admin/show_comments.html", comments=comments)
 
 
-@app.route("/comments/delete/<comm_id>")
+@app.route("/comments/delete/<int:comm_id>")
+@admin_required
 def delete_comment(comm_id):
-    if not _is_admin():
-        return redirect(url_for("index"))
-
     comment = Comment.query.get_or_404(comm_id)
     db.session.delete(comment)
-    db.session.commit()
-    flash("تم حذف التعليق بنجاح", 'success')
+    if _commit_or_rollback("حدث خطأ أثناء حذف التعليق"):
+        flash("تم حذف التعليق بنجاح", "success")
     return redirect(url_for("show_comments"))
